@@ -3,8 +3,18 @@ name: Build LEGO DC Super-Villains iOS IPA (nxnative)
 on:
   workflow_dispatch:
     inputs:
+      slim_dump_url:
+        description: 'Direct URL to slim_pack.zip (base/exefs + shaders-only base/romfs + control; ~100-300 MB, NO prod.keys needed!)'
+        required: false
+        default: ''
+        type: string
+      romfs_identity:
+        description: 'Real DMROMFSID1 line from your local 11.7 GB romfs.img (patched into IPA romfs.id when using slim_dump_url)'
+        required: false
+        default: ''
+        type: string
       nsp_url:
-        description: 'Direct temporary download URL for your Base Game .nsp (leave empty to only build Windows nx_extract.exe)'
+        description: 'Alternative: Direct URL for full Base Game .nsp (requires PROD_KEYS secret)'
         required: false
         default: ''
         type: string
@@ -32,12 +42,12 @@ on:
         default: false
         type: boolean
       skip_heap_check:
-        description: 'Skip Mac heap/region boot check (--no-heap-check)'
+        description: 'Skip Mac heap/region boot check (--no-heap-check; automatically enabled for slim_dump_url)'
         required: false
         default: false
         type: boolean
       build_win_extractor:
-        description: 'Also build Windows nx_extract.exe (so you generate romfs.img locally on Windows)'
+        description: 'Build Windows nx_extract.exe (leave all URLs empty to ONLY build nx_extract.exe in ~1 min!)'
         required: false
         default: true
         type: boolean
@@ -90,7 +100,7 @@ jobs:
 
   build-ios-ipa:
     name: Build iOS IPA (nxnative on xcode-27)
-    if: ${{ inputs.nsp_url != '' }}
+    if: ${{ inputs.slim_dump_url != '' || inputs.nsp_url != '' }}
     runs-on: xcode-27
     timeout-minutes: 240
     steps:
@@ -101,7 +111,6 @@ jobs:
         run: |
           echo "=== Disk space before cleanup ==="
           df -h
-          # Remove unused simulator runtimes and caches to maximize space for the 11.7 GB NSP
           xcrun simctl delete unavailable || true
           xcrun simctl runtime delete all || true
           rm -rf ~/Library/Caches/Homebrew /Library/Developer/CoreSimulator/Images/* || true
@@ -128,7 +137,8 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/seedds/nxnative.git "$RUNNER_TEMP/nxnative"
 
-      - name: Prepare prod.keys from GitHub Secret
+      - name: Prepare prod.keys from GitHub Secret (NSP mode only)
+        if: ${{ inputs.slim_dump_url == '' && inputs.nsp_url != '' }}
         env:
           PROD_KEYS_RAW: ${{ secrets.PROD_KEYS }}
           PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
@@ -146,13 +156,32 @@ jobs:
           chmod 600 "$RUNNER_TEMP/keys/prod.keys"
           echo "prod.keys loaded ($(wc -l < "$RUNNER_TEMP/keys/prod.keys") lines)."
 
-      - name: Download game NSP(s)
+      - name: Download Slim Dump Pack (Slim mode — no 11.7 GB upload!)
+        if: ${{ inputs.slim_dump_url != '' }}
+        env:
+          SLIM_URL: ${{ inputs.slim_dump_url }}
+        run: |
+          source "$RUNNER_TEMP/nxvenv/bin/activate"
+          mkdir -p "$RUNNER_TEMP/game_input"
+          if [[ "$SLIM_URL" == *"drive.google.com"* ]]; then
+            gdown --fuzzy "$SLIM_URL" -O "$RUNNER_TEMP/slim_pack.zip"
+          else
+            curl -fL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/slim_pack.zip" "$SLIM_URL"
+          fi
+          ls -lh "$RUNNER_TEMP/slim_pack.zip"
+          unzip -q "$RUNNER_TEMP/slim_pack.zip" -d "$RUNNER_TEMP/game_input"
+          rm -f "$RUNNER_TEMP/slim_pack.zip"
+          find "$RUNNER_TEMP/game_input" -maxdepth 3
+          df -h
+
+      - name: Download game NSP(s) (Full NSP mode)
+        if: ${{ inputs.slim_dump_url == '' && inputs.nsp_url != '' }}
         env:
           NSP_URL: ${{ inputs.nsp_url }}
           UPDATE_NSP_URL: ${{ inputs.update_nsp_url }}
         run: |
           source "$RUNNER_TEMP/nxvenv/bin/activate"
-          mkdir -p "$RUNNER_TEMP/game_nsp"
+          mkdir -p "$RUNNER_TEMP/game_input"
 
           download_file() {
             local url="$1"
@@ -165,11 +194,10 @@ jobs:
           }
 
           echo "Downloading Base NSP..."
-          download_file "$NSP_URL" "$RUNNER_TEMP/game_nsp/base.nsp"
-          ls -lh "$RUNNER_TEMP/game_nsp/base.nsp"
+          download_file "$NSP_URL" "$RUNNER_TEMP/game_input/base.nsp"
+          ls -lh "$RUNNER_TEMP/game_input/base.nsp"
 
-          # Verify PFS0 magic so we catch bad/HTML links immediately
-          MAGIC=$(head -c 4 "$RUNNER_TEMP/game_nsp/base.nsp" | tr -cd '[:print:]')
+          MAGIC=$(head -c 4 "$RUNNER_TEMP/game_input/base.nsp" | tr -cd '[:print:]')
           echo "Base file header magic: $MAGIC"
           if [ "$MAGIC" != "PFS0" ]; then
             echo "::error::Downloaded file is NOT a valid NSP (expected PFS0 header, got '$MAGIC'). Check your direct download link!"
@@ -178,20 +206,22 @@ jobs:
 
           if [ -n "$UPDATE_NSP_URL" ]; then
             echo "Downloading Update NSP..."
-            download_file "$UPDATE_NSP_URL" "$RUNNER_TEMP/game_nsp/update.nsp"
-            ls -lh "$RUNNER_TEMP/game_nsp/update.nsp"
+            download_file "$UPDATE_NSP_URL" "$RUNNER_TEMP/game_input/update.nsp"
+            ls -lh "$RUNNER_TEMP/game_input/update.nsp"
           fi
           df -h
 
-      - name: Verify NSP contents and keys with nx_extract
+      - name: Verify NSP contents and keys with nx_extract (Full NSP mode)
+        if: ${{ inputs.slim_dump_url == '' && inputs.nsp_url != '' }}
         run: |
           NX_EXTRACT="$RUNNER_TEMP/nxnative/dm/tools/nx_extract_bin/nx_extract"
           chmod +x "$NX_EXTRACT"
-          "$NX_EXTRACT" "$RUNNER_TEMP/keys/prod.keys" --contents "$RUNNER_TEMP/game_nsp"/*.nsp
-          "$NX_EXTRACT" "$RUNNER_TEMP/keys/prod.keys" --keys "$RUNNER_TEMP/game_nsp"/*.nsp
+          "$NX_EXTRACT" "$RUNNER_TEMP/keys/prod.keys" --contents "$RUNNER_TEMP/game_input"/*.nsp
+          "$NX_EXTRACT" "$RUNNER_TEMP/keys/prod.keys" --keys "$RUNNER_TEMP/game_input"/*.nsp
 
       - name: Build iOS IPA with nxnative (--romfs separate)
         env:
+          SLIM_MODE: ${{ inputs.slim_dump_url != '' }}
           SURVEY_ONLY: ${{ inputs.survey_only }}
           GPU_PSO: ${{ inputs.gpu_pso }}
           ALLOW_OTHER_METAL: ${{ inputs.allow_other_metal }}
@@ -201,8 +231,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/out"
 
           ARGS=(
-            "$RUNNER_TEMP/game_nsp"
-            -k "$RUNNER_TEMP/keys/prod.keys"
+            "$RUNNER_TEMP/game_input"
             --work-dir "$RUNNER_TEMP/work"
             --out "$RUNNER_TEMP/out/"
             --romfs separate
@@ -210,6 +239,13 @@ jobs:
             --app-name "LEGO DC Super-Villains"
             --progress lines
           )
+
+          if [ "$SLIM_MODE" != "true" ]; then
+            ARGS+=(-k "$RUNNER_TEMP/keys/prod.keys")
+          else
+            # Slim mode has shaders-only RomFS, so skip Mac runtime heap check
+            ARGS+=(--no-heap-check)
+          fi
 
           if [ "$SURVEY_ONLY" = "true" ]; then
             ARGS+=(--survey-only)
@@ -223,7 +259,7 @@ jobs:
             ARGS+=(--allow-other-metal)
           fi
 
-          if [ "$SKIP_HEAP_CHECK" = "true" ]; then
+          if [ "$SKIP_HEAP_CHECK" = "true" ] && [ "$SLIM_MODE" != "true" ]; then
             ARGS+=(--no-heap-check)
           fi
 
@@ -235,30 +271,50 @@ jobs:
           cd "$RUNNER_TEMP/nxnative"
           python3 scripts/build_ipa_from_nsp.py "${ARGS[@]}"
 
+      - name: Patch real RomFS identity into IPA (Slim mode)
+        if: ${{ success() && inputs.romfs_identity != '' && !inputs.survey_only }}
+        env:
+          REAL_ROMFS_ID: ${{ inputs.romfs_identity }}
+        run: |
+          IPA_FILE=$(ls "$RUNNER_TEMP/out"/*.ipa 2>/dev/null | head -n 1 || true)
+          if [ -n "$IPA_FILE" ]; then
+            echo "Patching Payload/*.app/romfs.id inside $IPA_FILE with real 11.7 GB RomFS identity..."
+            mkdir -p "$RUNNER_TEMP/ipa_patch"
+            unzip -q "$IPA_FILE" -d "$RUNNER_TEMP/ipa_patch"
+            APP_DIR=$(find "$RUNNER_TEMP/ipa_patch/Payload" -maxdepth 1 -name "*.app" | head -n 1)
+            printf '%s\n' "$REAL_ROMFS_ID" > "$APP_DIR/romfs.id"
+            echo "Patched $APP_DIR/romfs.id:"
+            cat "$APP_DIR/romfs.id"
+            rm -f "$IPA_FILE"
+            (cd "$RUNNER_TEMP/ipa_patch" && zip -q -r "$IPA_FILE" Payload)
+            rm -rf "$RUNNER_TEMP/ipa_patch"
+          fi
+
       - name: Collect outputs and compute RomFS identity
         if: always()
+        env:
+          REAL_ROMFS_ID: ${{ inputs.romfs_identity }}
         run: |
           mkdir -p "$RUNNER_TEMP/artifacts"
 
-          # Copy built IPA(s)
           cp "$RUNNER_TEMP/out"/*.ipa "$RUNNER_TEMP/artifacts/" 2>/dev/null || true
 
-          # Copy survey and provisional profile if generated
-          find "$RUNNER_TEMP/game_nsp" "$RUNNER_TEMP/work" -maxdepth 4 -name "survey.md" -exec cp {} "$RUNNER_TEMP/artifacts/" \; 2>/dev/null || true
+          find "$RUNNER_TEMP/game_input" "$RUNNER_TEMP/work" -maxdepth 4 -name "survey.md" -exec cp {} "$RUNNER_TEMP/artifacts/" \; 2>/dev/null || true
           find "$RUNNER_TEMP/work/profile" -maxdepth 3 -name "game.tsv" -exec cp {} "$RUNNER_TEMP/artifacts/provisional_game.tsv" \; 2>/dev/null || true
 
-          # Compute RomFS identity line for matching on Windows
-          ROMFS_IMG=$(find "$RUNNER_TEMP/work/extract" -maxdepth 3 -name "RomFS.img" 2>/dev/null | head -n 1 || true)
-          if [ -n "$ROMFS_IMG" ] && [ -f "$ROMFS_IMG" ]; then
-            python3 "$RUNNER_TEMP/nxnative/dm/tools/romfs_image.py" --identity "$ROMFS_IMG" | tee "$RUNNER_TEMP/artifacts/romfs_identity.txt"
+          if [ -n "$REAL_ROMFS_ID" ]; then
+            printf '%s\n' "$REAL_ROMFS_ID" > "$RUNNER_TEMP/artifacts/romfs_identity.txt"
+          else
+            ROMFS_IMG=$(find "$RUNNER_TEMP/work/extract" -maxdepth 3 -name "RomFS.img" 2>/dev/null | head -n 1 || true)
+            if [ -n "$ROMFS_IMG" ] && [ -f "$ROMFS_IMG" ]; then
+              python3 "$RUNNER_TEMP/nxnative/dm/tools/romfs_image.py" --identity "$ROMFS_IMG" | tee "$RUNNER_TEMP/artifacts/romfs_identity.txt"
+            fi
           fi
 
-          # Bundle logs for debugging
           if [ -d "$RUNNER_TEMP/work/logs" ]; then
             tar -czf "$RUNNER_TEMP/artifacts/build_logs.tar.gz" -C "$RUNNER_TEMP/work" logs
           fi
 
-          # Clean up sensitive keys immediately
           rm -rf "$RUNNER_TEMP/keys" || true
           ls -lh "$RUNNER_TEMP/artifacts"
 
