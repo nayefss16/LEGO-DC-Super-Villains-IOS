@@ -1,0 +1,328 @@
+name: Build LEGO DC Super-Villains iOS IPA (nxnative)
+
+on:
+  workflow_dispatch:
+    inputs:
+      nsp_url:
+        description: 'Direct temporary download URL for your Base Game .nsp (leave empty to only build Windows nx_extract.exe)'
+        required: false
+        default: ''
+        type: string
+      update_nsp_url:
+        description: 'Optional direct download URL for an Update .nsp'
+        required: false
+        default: ''
+        type: string
+      survey_only:
+        description: 'Survey only (fast check of Title ID, modules, and shaders without compiling IPA)'
+        required: false
+        default: false
+        type: boolean
+      gpu_pso:
+        description: 'Prebuild GPU pipeline cache (none = build on iPhone 17 first launch [faster/smaller]; g18p = A19/iPhone 17)'
+        required: false
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - g18p
+      allow_other_metal:
+        description: 'Allow Metal compiler version below recommended lock if needed'
+        required: false
+        default: false
+        type: boolean
+      skip_heap_check:
+        description: 'Skip Mac heap/region boot check (--no-heap-check)'
+        required: false
+        default: false
+        type: boolean
+      build_win_extractor:
+        description: 'Also build Windows nx_extract.exe (so you generate romfs.img locally on Windows)'
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: 'Publish outputs to a GitHub Release (recommended: supports files up to 2 GB)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-win-extractor:
+    name: Build Windows nx_extract.exe
+    if: ${{ inputs.build_win_extractor }}
+    runs-on: windows-latest
+    steps:
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Clone nxnative (sparse checkout nx_extract)
+        shell: pwsh
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/seedds/nxnative.git nxnative
+          cd nxnative
+          git sparse-checkout set dm/tools/nx_extract
+
+      - name: Build single-file nx_extract.exe for win-x64
+        shell: pwsh
+        run: |
+          dotnet publish nxnative/dm/tools/nx_extract/nx_extract.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishAot=false `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o out_win
+          Get-ChildItem out_win
+
+      - name: Upload nx_extract.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-nx-extract
+          path: out_win/nx_extract.exe
+          retention-days: 14
+
+  build-ios-ipa:
+    name: Build iOS IPA (nxnative on xcode-27)
+    if: ${{ inputs.nsp_url != '' }}
+    runs-on: xcode-27
+    timeout-minutes: 240
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up disk space on macOS runner
+        run: |
+          echo "=== Disk space before cleanup ==="
+          df -h
+          # Remove unused simulator runtimes and caches to maximize space for the 11.7 GB NSP
+          xcrun simctl delete unavailable || true
+          xcrun simctl runtime delete all || true
+          rm -rf ~/Library/Caches/Homebrew /Library/Developer/CoreSimulator/Images/* || true
+          echo "=== Disk space after cleanup ==="
+          df -h
+
+      - name: Check Xcode and Metal Toolchain
+        run: |
+          xcodebuild -version
+          xcrun -sdk iphoneos --show-sdk-version || true
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          xcrun metal --version
+
+      - name: Install nxnative dependencies
+        run: |
+          brew install xcodegen zstd glslang
+          python3 --version
+          python3 -m venv "$RUNNER_TEMP/nxvenv"
+          source "$RUNNER_TEMP/nxvenv/bin/activate"
+          python3 -m pip install --upgrade pip
+          python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic "backports.zstd; python_version < '3.14'" gdown
+
+      - name: Clone seedds/nxnative
+        run: |
+          git clone --depth 1 https://github.com/seedds/nxnative.git "$RUNNER_TEMP/nxnative"
+
+      - name: Prepare prod.keys from GitHub Secret
+        env:
+          PROD_KEYS_RAW: ${{ secrets.PROD_KEYS }}
+          PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
+        run: |
+          set +x
+          mkdir -p "$RUNNER_TEMP/keys"
+          if [ -n "$PROD_KEYS_RAW" ]; then
+            printf '%s\n' "$PROD_KEYS_RAW" > "$RUNNER_TEMP/keys/prod.keys"
+          elif [ -n "$PROD_KEYS_B64" ]; then
+            printf '%s' "$PROD_KEYS_B64" | base64 --decode > "$RUNNER_TEMP/keys/prod.keys"
+          else
+            echo "::error::Missing PROD_KEYS (or PROD_KEYS_B64) repository secret! Add it in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          chmod 600 "$RUNNER_TEMP/keys/prod.keys"
+          echo "prod.keys loaded ($(wc -l < "$RUNNER_TEMP/keys/prod.keys") lines)."
+
+      - name: Download game NSP(s)
+        env:
+          NSP_URL: ${{ inputs.nsp_url }}
+          UPDATE_NSP_URL: ${{ inputs.update_nsp_url }}
+        run: |
+          source "$RUNNER_TEMP/nxvenv/bin/activate"
+          mkdir -p "$RUNNER_TEMP/game_nsp"
+
+          download_file() {
+            local url="$1"
+            local out="$2"
+            if [[ "$url" == *"drive.google.com"* ]]; then
+              gdown --fuzzy "$url" -O "$out"
+            else
+              curl -fL --retry 3 --retry-delay 5 -o "$out" "$url"
+            fi
+          }
+
+          echo "Downloading Base NSP..."
+          download_file "$NSP_URL" "$RUNNER_TEMP/game_nsp/base.nsp"
+          ls -lh "$RUNNER_TEMP/game_nsp/base.nsp"
+
+          # Verify PFS0 magic so we catch bad/HTML links immediately
+          MAGIC=$(head -c 4 "$RUNNER_TEMP/game_nsp/base.nsp" | tr -cd '[:print:]')
+          echo "Base file header magic: $MAGIC"
+          if [ "$MAGIC" != "PFS0" ]; then
+            echo "::error::Downloaded file is NOT a valid NSP (expected PFS0 header, got '$MAGIC'). Check your direct download link!"
+            exit 1
+          fi
+
+          if [ -n "$UPDATE_NSP_URL" ]; then
+            echo "Downloading Update NSP..."
+            download_file "$UPDATE_NSP_URL" "$RUNNER_TEMP/game_nsp/update.nsp"
+            ls -lh "$RUNNER_TEMP/game_nsp/update.nsp"
+          fi
+          df -h
+
+      - name: Verify NSP contents and keys with nx_extract
+        run: |
+          NX_EXTRACT="$RUNNER_TEMP/nxnative/dm/tools/nx_extract_bin/nx_extract"
+          chmod +x "$NX_EXTRACT"
+          "$NX_EXTRACT" "$RUNNER_TEMP/keys/prod.keys" --contents "$RUNNER_TEMP/game_nsp"/*.nsp
+          "$NX_EXTRACT" "$RUNNER_TEMP/keys/prod.keys" --keys "$RUNNER_TEMP/game_nsp"/*.nsp
+
+      - name: Build iOS IPA with nxnative (--romfs separate)
+        env:
+          SURVEY_ONLY: ${{ inputs.survey_only }}
+          GPU_PSO: ${{ inputs.gpu_pso }}
+          ALLOW_OTHER_METAL: ${{ inputs.allow_other_metal }}
+          SKIP_HEAP_CHECK: ${{ inputs.skip_heap_check }}
+        run: |
+          source "$RUNNER_TEMP/nxvenv/bin/activate"
+          mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/out"
+
+          ARGS=(
+            "$RUNNER_TEMP/game_nsp"
+            -k "$RUNNER_TEMP/keys/prod.keys"
+            --work-dir "$RUNNER_TEMP/work"
+            --out "$RUNNER_TEMP/out/"
+            --romfs separate
+            --shader-files
+            --app-name "LEGO DC Super-Villains"
+            --progress lines
+          )
+
+          if [ "$SURVEY_ONLY" = "true" ]; then
+            ARGS+=(--survey-only)
+          fi
+
+          if [ "$GPU_PSO" != "none" ]; then
+            ARGS+=(--gpu "$GPU_PSO")
+          fi
+
+          if [ "$ALLOW_OTHER_METAL" = "true" ]; then
+            ARGS+=(--allow-other-metal)
+          fi
+
+          if [ "$SKIP_HEAP_CHECK" = "true" ]; then
+            ARGS+=(--no-heap-check)
+          fi
+
+          # Apply any custom game profile committed in this repo under custom_profiles/
+          if [ -d "custom_profiles" ] && [ "$(ls -A custom_profiles 2>/dev/null)" ]; then
+            cp -R custom_profiles/* "$RUNNER_TEMP/nxnative/dm/games/"
+          fi
+
+          cd "$RUNNER_TEMP/nxnative"
+          python3 scripts/build_ipa_from_nsp.py "${ARGS[@]}"
+
+      - name: Collect outputs and compute RomFS identity
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifacts"
+
+          # Copy built IPA(s)
+          cp "$RUNNER_TEMP/out"/*.ipa "$RUNNER_TEMP/artifacts/" 2>/dev/null || true
+
+          # Copy survey and provisional profile if generated
+          find "$RUNNER_TEMP/game_nsp" "$RUNNER_TEMP/work" -maxdepth 4 -name "survey.md" -exec cp {} "$RUNNER_TEMP/artifacts/" \; 2>/dev/null || true
+          find "$RUNNER_TEMP/work/profile" -maxdepth 3 -name "game.tsv" -exec cp {} "$RUNNER_TEMP/artifacts/provisional_game.tsv" \; 2>/dev/null || true
+
+          # Compute RomFS identity line for matching on Windows
+          ROMFS_IMG=$(find "$RUNNER_TEMP/work/extract" -maxdepth 3 -name "RomFS.img" 2>/dev/null | head -n 1 || true)
+          if [ -n "$ROMFS_IMG" ] && [ -f "$ROMFS_IMG" ]; then
+            python3 "$RUNNER_TEMP/nxnative/dm/tools/romfs_image.py" --identity "$ROMFS_IMG" | tee "$RUNNER_TEMP/artifacts/romfs_identity.txt"
+          fi
+
+          # Bundle logs for debugging
+          if [ -d "$RUNNER_TEMP/work/logs" ]; then
+            tar -czf "$RUNNER_TEMP/artifacts/build_logs.tar.gz" -C "$RUNNER_TEMP/work" logs
+          fi
+
+          # Clean up sensitive keys immediately
+          rm -rf "$RUNNER_TEMP/keys" || true
+          ls -lh "$RUNNER_TEMP/artifacts"
+
+      - name: Upload survey, logs, and RomFS identity artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-and-metadata
+          path: |
+            ${{ runner.temp }}/artifacts/survey.md
+            ${{ runner.temp }}/artifacts/provisional_game.tsv
+            ${{ runner.temp }}/artifacts/romfs_identity.txt
+            ${{ runner.temp }}/artifacts/build_logs.tar.gz
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload IPA artifact (if under 450 MB)
+        if: success() && !inputs.survey_only
+        run: |
+          IPA_FILE=$(ls "$RUNNER_TEMP/artifacts"/*.ipa 2>/dev/null | head -n 1 || true)
+          if [ -n "$IPA_FILE" ]; then
+            SIZE_MB=$(du -m "$IPA_FILE" | cut -f1)
+            echo "Built IPA size: ${SIZE_MB} MB"
+            echo "IPA_PATH=$IPA_FILE" >> "$GITHUB_ENV"
+          fi
+
+      - name: Publish GitHub Release with IPA and metadata
+        if: success() && inputs.publish_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          NOTES="Automated nxnative iOS build for LEGO DC Super-Villains (separate RomFS mode)."
+          if [ -f "$RUNNER_TEMP/artifacts/romfs_identity.txt" ]; then
+            ID_LINE=$(cat "$RUNNER_TEMP/artifacts/romfs_identity.txt")
+            NOTES="${NOTES}\n\n**RomFS Identity (verify on Windows):**\n\`\`\`\n${ID_LINE}\n\`\`\`"
+          fi
+          gh release create "$TAG" "$RUNNER_TEMP/artifacts"/* \
+            --title "LEGO DC Super-Villains iOS ($TAG)" \
+            --notes "$(printf '%b' "$NOTES")" \
+            --prerelease
+
+  attach-win-extractor-to-release:
+    name: Attach nx_extract.exe to Release
+    needs: [build-win-extractor, build-ios-ipa]
+    if: ${{ always() && needs.build-win-extractor.result == 'success' && inputs.publish_release }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download nx_extract.exe artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-nx-extract
+          path: win_bin
+
+      - name: Create or update GitHub Release with nx_extract.exe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" win_bin/nx_extract.exe --clobber
+          else
+            gh release create "$TAG" win_bin/nx_extract.exe \
+              --title "Windows nx_extract.exe ($TAG)" \
+              --notes "Windows x64 nx_extract.exe built from seedds/nxnative to generate romfs.img locally." \
+              --prerelease
+          fi

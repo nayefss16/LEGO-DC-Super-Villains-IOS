@@ -1,0 +1,20 @@
+# Never commit game files, encryption keys, or build outputs!
+*.nsp
+*.xci
+*.nsz
+*.xcz
+*.nca
+*.nup
+*.keys
+prod.keys
+title.keys
+*.img
+*.ipa
+*.app/
+*_build/
+*_survey/
+romfs_out/
+nxnative/
+nx_extract.exe
+.DS_Store
+Thumbs.db
